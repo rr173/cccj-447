@@ -9,7 +9,8 @@
 
 ```bash
 python3 server.py --port 8070 --data-dir data   # 启动服务
-python3 demo.py                                  # 自包含演示（自带起停/重启服务，含断言）
+python3 demo.py                                  # 管路调度自包含演示（自带起停/重启服务，含断言）
+python3 qc_demo.py                               # 装桶质检放行与召回演示（独立 oracle 核对上下界，含断言）
 ```
 
 ## 模型
@@ -57,6 +58,23 @@ python3 demo.py                                  # 自包含演示（自带起�
 | GET  | `/field/instructions[/{id}]` | 现场指令及已确定结果 |
 | GET  | `/audit/tanks` | 各正品罐实收的批号与数量（verified/actual 双视图） |
 | GET  | `/audit/receipts` | 现场入罐流水 |
+| POST | `/warehouse/bottlings` `{label_id,unit_qty,source_order}` | 装桶登记：未使用桶签＋正整数单位量＋一张已核清正品罐入罐单；同单分次累计不得超过核清实送量 |
+| POST | `/warehouse/qc` `{source_order,conclusion,note?}`（也可 `POST /warehouse/qc/{source_order}`） | 按来源单登记质检 `PENDING`(默认)/`PASSED`/`QUARANTINED`，复验可改，留历史 |
+| GET  | `/warehouse/qc[/{source_order}]`、`/warehouse/sources` | 质检结论/复验历史；可装桶来源单的实送、已装、余量与质检 |
+| POST | `/warehouse/relabels` `{event_id?,old_labels,new_labels,candidates}` | 补签：一组在库旧签、等量全新签、每张新签的候选旧签；登记前校验全部历史仍存在可行对应 |
+| POST | `/warehouse/clues` `{clue_type:PAIR|GROUP_COUNT,...}` | 补线索：签对 `MATCH`/`MISMATCH`；或某补签选定新签中恰有 `count` 桶来自 `source_order` |
+| GET  | `/warehouse/labels`、`/relabels`、`/clues`、`/state` | 桶签状态（ACTIVE/RETIRED/DELIVERED）、补签事件（含线索）、线索、仓库全量台账 |
+| POST | `/warehouse/outbound` `{outbound_id,labels}` | 按出库单号一次提交一组在库签；所有可行对应中每桶来源均须 `PASSED` 才整单出库；锁定签与数量 |
+| GET  | `/warehouse/outbound[/{id}]` | 出库单与锁定的 `lines:[{label,unit_qty}]`；同单号同批（序无关）取回原结果，换批 409 |
+| GET  | `/warehouse/recall[/{outbound_id}]`（复数 `/recalls` 同义） | 召回分析：可能受隔离影响的签、受影响单位量 min/max 及各自可达世界见证 |
+| GET  | `/warehouse/rejections` | 仓库环节被拒原因台账 |
+
+仓库环节拒因：`LABEL_EXISTS`、`BAD_UNIT_QTY`、`BOTTLING_CAP_EXCEEDED`、
+`SOURCE_ORDER_NOT_FOUND`、`SOURCE_NOT_VERIFIED_TANK`、`LABEL_COUNT_MISMATCH`、
+`GROUP_FILL_MISMATCH`、`NEW_LABEL_NOT_FRESH`、`BAD_CANDIDATES`、
+`CORRESPONDENCE_INCONSISTENT`（补签/线索会让全部历史不再存在任一可行实物对应，
+本次登记拒收且不落库）、`QC_NOT_RELEASED`（某可行对应下有拟出库桶来源未通过质检）、
+`OUTBOUND_ID_REUSED`、`BUCKET_ALREADY_DELIVERED`、`LABEL_NOT_IN_STOCK`。
 
 拒单原因：`COLOR_NOT_ACCEPTED`（推算有不可接受颜色进罐）、`CAPACITY_EXCEEDED`
 （装不下）、`UNVERIFIED_ORDER_CONFLICT`（未核清单据占用管段/同罐）、
@@ -98,8 +116,110 @@ python3 demo.py                                  # 自包含演示（自带起�
 12. **查账**：`/audit/tanks` 得 T1 实收 `{B2:2}` 余 6、T2 实收 `{B3:1}` 余 4；
     `/rejections` 三条原因齐全；`/orders` 每单实送结果可追溯。
 
+## 装桶后的质检放行与召回（`qc_demo.py` 逐步演示）
+
+装桶是收料核清之后的**仓库台账**：桶签、单位量、来源入罐单、补签对应、质检结论、
+出库与召回全部落在 `orders.db` 的 `wh_*` 表中（与开单台账同库、同一把全局锁，
+事务提交即持久；原管路与入罐历史接口原样可用）。
+
+### 实物对应模型（精确求解，不是概率估计）
+
+- 每张装桶原签（`kind=ORIG`）固定指向一只物理桶，登记 `unit_qty`（正整数）与一张
+  已核清正品罐入罐单；一桶只挂一张来源单；同一来源单所有装桶登记的单位量之和
+  ≤ 该单 `actual_units`（核清实送量）。
+- 一次补签事件给出旧签组 `O`（当时 `ACTIVE` 在库）、等量全新签 `N`（从未登记）、
+  以及每张新签的候选旧签。真实对应是双射 `m: N→O`，且 `m(n)` 必须在候选内。
+  同组桶规格装量相同：登记时校验旧签单位量一致，新签继承该组单位量。
+  旧签随即 `RETIRED` 退出在库；新签 `ACTIVE`，可作为后续补签的旧签（形成血缘链）。
+- 线索是对同一组双射的追加硬约束：
+  - `PAIR`：`{new_label,old_label,relation:"MATCH"|"MISMATCH"}`，强制/禁止一条边；
+  - `GROUP_COUNT`：`{selected_new_labels:[...],source_order,count:k}`，
+    约束选定新签在全部可行对应下，恰有 k 只桶的根源是该来源单
+    （根源沿补签链回溯到 ORIG 签；跨事件耦合由回溯求解处理）。
+- **任何补签或线索登记前**，系统把“全部既有记录 + 本次记录”建成约束模型并求
+  至少一个完整对应；不可满足即 `422 CORRESPONDENCE_INCONSISTENT`，本次不写库。
+  求解按补签血缘连通分量分解、事件内回溯枚举双射并即时应用计数线索，
+  因此召回的 min/max 是**全部可行对应上的精确极值**，响应里的 `min_witness` /
+  `max_witness` 给出取得该界的一种完整对应（`label_sources` + 各事件 `matchings`），
+  可用它重算受影响量核对“每个上下界都能由一种对应取得”。`qc_demo.py` 内置一个
+  独立的朴素暴力 oracle，在结尾对每张出库单逐单核对服务器上下界。
+
+### 放行与出库语义
+
+- 质检结论**按来源单**登记，默认 `PENDING`；`PASSED` / `QUARANTINED` 均可经复验改写，
+  每次变更留 `wh_qc_history`。
+- `POST /warehouse/outbound` 按单号一次提交一组在库签。放行条件是**全称**的：
+  在当前记录的每一种可行对应中，每个拟出库签回溯到的来源单质检都必须是 `PASSED`
+  （待检或隔离都拦），否则 `422 QC_NOT_RELEASED` 并给出首个反例对应。
+- 出库成功即锁定 `{labels, lines:[{label,unit_qty}], total_units, ts}`，
+  桶签置 `DELIVERED`；同一签/同一物理桶不能再进任何出库单（`409 BUCKET_ALREADY_DELIVERED`）。
+  同单号重送**同批桶**（按签集合比较，顺序无关）返回原结果；同单号换批 `409 OUTBOUND_ID_REUSED`。
+  并发由全局 `RLock` + SQLite 事务串行化：`qc_demo.py` 中两个线程抢同一只桶、
+  三个线程同单号并发重送，结果唯一且可重放；重启服务后台账与判定继续有效。
+
+### 召回
+
+`GET /warehouse/recall/{outbound_id}`（或 `/warehouse/recall` 一次看全部）按
+**当前**线索与质检结论计算：
+
+- `affected_labels`：在至少一种可行对应下可能回溯到 `QUARANTINED` 来源的锁定桶签；
+- `affected_units_min/max`：所有可行对应中，受隔离影响桶的锁定单位量之和的精确上下界；
+- `per_label`：每张锁定签在各可行对应下的全部可能来源及当前质检结论；
+- `min_witness/max_witness`：取得上下界的完整对应方式。
+
+后补线索或质检复验只会改变召回分析；出库单锁定的签、数量与时间戳永不改写
+（“历史交付事实保持原样”）。
+
+### 接口示例（完整可跑剧情见 `python3 qc_demo.py`）
+
+```bash
+python3 server.py --port 8070 --data-dir data &
+
+# 前提：来源单 IN-B 已是 /orders 中 SETTLED 且 dest=tank 的核清入罐单（见 demo.py 流程）
+
+# 1) 装桶：B1 签、2 单位、来自 IN-B（IN-B 累计装桶量不得超过其 actual_units）
+curl -s -X POST localhost:8070/warehouse/bottlings -H 'Content-Type: application/json' \
+  -d '{"label_id":"B1","unit_qty":2,"source_order":"IN-B"}'
+
+# 2) 质检放行（默认待检；复验可改）。补签组混合两张来源单时，两张都要先通过
+curl -s -X POST localhost:8070/warehouse/qc -H 'Content-Type: application/json' \
+  -d '{"source_order":"IN-B","conclusion":"PASSED"}'
+curl -s -X POST localhost:8070/warehouse/qc -H 'Content-Type: application/json' \
+  -d '{"source_order":"IN-G","conclusion":"PASSED"}'
+
+# 3) 补签：旧签 B1(来自 IN-B)/G1(来自 IN-G) 组 -> 新签 N1/N2；候选只给“可能对应”，真实对应是双射
+curl -s -X POST localhost:8070/warehouse/relabels -H 'Content-Type: application/json' \
+  -d '{"event_id":"RL-1","old_labels":["B1","G1"],"new_labels":["N1","N2"],
+       "candidates":{"N1":["B1","G1"],"N2":["B1","G1"]}}'
+
+# 4) 出库放行：所有可行对应下 N1/N2 的来源都必须已通过质检
+curl -s -X POST localhost:8070/warehouse/outbound -H 'Content-Type: application/json' \
+  -d '{"outbound_id":"OUT-1","labels":["N1","N2"]}'
+
+# 5) 出库后追查召回（质检员把来源单置为隔离后）
+curl -s -X POST localhost:8070/warehouse/qc -H 'Content-Type: application/json' \
+  -d '{"source_order":"IN-G","conclusion":"QUARANTINED"}'
+curl -s localhost:8070/warehouse/recall/OUT-1
+
+# 6) 事后补证（已出库/已换签的历史也可补），召回上下界随之收紧；矛盾登记被拒
+curl -s -X POST localhost:8070/warehouse/clues -H 'Content-Type: application/json' \
+  -d '{"clue_type":"PAIR","event_id":"RL-1","new_label":"N1","old_label":"B1","relation":"MATCH"}'
+curl -s -X POST localhost:8070/warehouse/clues -H 'Content-Type: application/json' \
+  -d '{"clue_type":"GROUP_COUNT","event_id":"RL-1",
+       "selected_new_labels":["N1","N2"],"source_order":"IN-G","count":1}'
+curl -s localhost:8070/warehouse/recall/OUT-1
+```
+
+`qc_demo.py` 的剧情把上述步骤串成一个带断言的完整故事：两张混合来源补签组产生
+`[0,4]` 的召回区间，出库后一条 PAIR 线索 + 一条 GROUP_COUNT 线索把区间收敛到
+`[2,2]`，并验证矛盾线索/不可满足补签被拒、重启续办、并发不重复交付、
+以及 oracle 逐单核对。
+
 ## 文件
 
-- `server.py` — 后端（开单端 + 模拟现场端 + 查账入口，两个独立 SQLite 库）
-- `demo.py` — 上述小例的可执行演示（自带断言，退出码非 0 即失败）
-- `demo_data/` — 演示运行产生的本地数据（删除即重置）
+- `server.py` — 后端（开单端 + 模拟现场端 + 查账入口 + 装桶质检/补签/出库/召回；
+  管路两库 `orders.db`/`field.db`，仓库 `wh_*` 表在 `orders.db`）
+- `demo.py` — 管路调度小例的可执行演示（自带断言，退出码非 0 即失败）
+- `qc_demo.py` — 装桶后质检放行与召回的可执行接口示例（自带起停/重启、并发与
+  独立暴力 oracle 核对，含断言）
+- `demo_data/`、`qc_demo_data/` — 演示运行产生的本地数据（删除即重置）
