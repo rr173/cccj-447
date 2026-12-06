@@ -33,6 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from scheduling import SchedError, SchedulingStore
+from batchweigh import BwError, BwReplayHit, BatchWeighStore
 
 # ---------------------------------------------------------------- 基础工具
 
@@ -213,6 +214,8 @@ class App:
         self.field = Store(os.path.join(data_dir, "field.db"), FIELD_SCHEMA)
         # 一班试样排程：表落在 orders.db，共用同一连接与同一把锁
         self.sched = SchedulingStore(self.orders.conn)
+        # 小批色浆称量与补配：bw_* 表同样落在 orders.db，自带可重入锁
+        self.bw = BatchWeighStore(self.orders.conn)
 
     # ---------------- 注册（两端写入相同的初始台账） ----------------
 
@@ -224,6 +227,8 @@ class App:
                         store.conn.execute(f"DELETE FROM {t}")
             # 排程表在 sched 初始化后才存在，单独清理（含 meta，恢复未开班状态）
             self.sched.reset()
+            # 称量补配台账同样单独清理
+            self.bw.reset()
         return {"ok": True}
 
     def _write_both(self, sql, params, dup_msg):
@@ -1587,6 +1592,21 @@ HELP = {
         "POST /sched/operations/{id}/start {now}       开工（引用有效作业表，按所排时刻/设备/前序校验）",
         "POST /sched/operations/{id}/complete {now}    完工（偏离安排即失效；检测超期标明 overdue）",
         "GET  /sched/state|versions[/{v}]|operations[/{id}]  排程台账与作业表",
+        "----- 小批色浆称量与补配（前缀 /batchweigh）-----",
+        "POST /batchweigh/batches {batch_id,initial_g,request_id?}",
+        "                     批料登记一次初始配料库存（整克）",
+        "POST /batchweigh/batches/{id}/assays {usable,content_a_mg_per_g,content_b_mg_per_g,note?,request_id?}",
+        "                     登记/复验化验；复验不可用即永久隔离（含量整数毫克/克）",
+        "GET  /batchweigh/batches[/{id}] 批料库存、化验状态与历史、公共可领量",
+        "POST /batchweigh/orders {order_id,target_g(1..200),conc_a_lo/hi,conc_b_lo/hi,allowed_batches(1..8),request_id?}",
+        "                     开配料工单；同单号同内容取回原单，改内容 409",
+        "POST /batchweigh/orders/{id}/weigh {batch_id,grams,request_id?}    公共库存→工位",
+        "POST /batchweigh/orders/{id}/returns {batch_id,grams,request_id?}  工位余料→公共库存",
+        "POST /batchweigh/orders/{id}/charges {batch_id,grams,request_id?}  工位→调配杯（记当时化验快照）",
+        "GET  /batchweigh/orders[/{id}]  实投明细、工位余料、杯中实况与办理状态",
+        "GET  /batchweigh/orders/{id}/replenish  补配方案（补称总克数最少；受阻/无方案显式标注，只读）",
+        "POST /batchweigh/orders/{id}/complete {request_id?}  凭实投记录验收完工（冻结配料凭据）",
+        "GET  /batchweigh/events[?order_id=...] 称量/退料/投料/完工全流水",
     ],
 }
 
@@ -1710,6 +1730,39 @@ def dispatch(app, method, parts, body, query):
         return 200, {"operations": app.sched.list_operations()}
     if method == "GET" and len(parts) == 3 and parts[:2] == ["sched", "operations"]:
         return 200, app.sched.get_operation(parts[2])
+    # ---------------- 小批色浆称量与补配 ----------------
+    if method == "POST" and parts == ["batchweigh", "batches"]:
+        return app.bw.register_batch(body)
+    if method == "GET" and parts == ["batchweigh", "batches"]:
+        return 200, app.bw.list_batches()
+    if method == "GET" and len(parts) == 3 and parts[:2] == ["batchweigh", "batches"]:
+        return 200, app.bw.get_batch(parts[2])
+    if (method == "POST" and len(parts) == 4
+            and parts[:2] == ["batchweigh", "batches"] and parts[3] == "assays"):
+        return app.bw.record_assay(parts[2], body)
+    if method == "POST" and parts == ["batchweigh", "orders"]:
+        return app.bw.create_order(body)
+    if method == "GET" and parts == ["batchweigh", "orders"]:
+        return 200, app.bw.list_orders()
+    if method == "GET" and len(parts) == 3 and parts[:2] == ["batchweigh", "orders"]:
+        return 200, app.bw.get_order(parts[2])
+    if method == "GET" and len(parts) == 4 \
+            and parts[:2] == ["batchweigh", "orders"] and parts[3] == "replenish":
+        return 200, app.bw.replenish(parts[2])
+    if method == "POST" and len(parts) == 4 \
+            and parts[:2] == ["batchweigh", "orders"] and parts[3] == "weigh":
+        return app.bw.weigh(parts[2], body)
+    if method == "POST" and len(parts) == 4 \
+            and parts[:2] == ["batchweigh", "orders"] and parts[3] == "returns":
+        return app.bw.return_material(parts[2], body)
+    if method == "POST" and len(parts) == 4 \
+            and parts[:2] == ["batchweigh", "orders"] and parts[3] == "charges":
+        return app.bw.charge(parts[2], body)
+    if method == "POST" and len(parts) == 4 \
+            and parts[:2] == ["batchweigh", "orders"] and parts[3] == "complete":
+        return app.bw.complete(parts[2], body)
+    if method == "GET" and parts == ["batchweigh", "events"]:
+        return 200, app.bw.list_events((query.get("order_id") or [None])[0])
     raise ApiError(404, "NOT_FOUND", "无此入口")
 
 
@@ -1756,6 +1809,10 @@ def make_handler(app):
                 code, obj = e.code, {"error": e.reason, "detail": e.detail}
             except SchedError as e:
                 code, obj = e.code, {"error": e.reason, "detail": e.detail}
+            except BwError as e:
+                code, obj = e.code, {"error": e.reason, "detail": e.detail}
+            except BwReplayHit as e:
+                code, obj = e.status, e.response
             except Exception as e:  # noqa: BLE001
                 code, obj = 500, {"error": "INTERNAL", "detail": repr(e)}
             self._send(code, obj)

@@ -12,6 +12,7 @@ python3 server.py --port 8070 --data-dir data   # 启动服务
 python3 demo.py                                  # 管路调度自包含演示（自带起停/重启服务，含断言）
 python3 qc_demo.py                               # 装桶质检放行与召回演示（独立 oracle 核对上下界，含断言）
 python3 sched_demo.py                            # 一班试样排程演示（排班/混样延期/停用重排/超期/并发/重启）
+python3 batchweigh_demo.py                       # 小批色浆称量与补配演示（分次实投补配/复验受阻改批/幂等/并发/重启）
 ```
 
 ## 模型
@@ -290,15 +291,118 @@ curl -s -X POST localhost:8070/sched/publish -H 'Content-Type: application/json'
 # 按所排时刻报开工/完工；混样延期完工后作业表 INVALID，重新 /sched/publish 即得重排版
 ```
 
+## 小批色浆称量与补配（`batchweigh.py` + `batchweigh_demo.py`）
+
+试验间做小批色浆时先把原料称到各工单工位、再分次倒进调配杯：少倒一点、批料复验
+变动或别的工单先领走余量，都可能让原配方无法继续。本子系统让配料员按**实际已投的料**
+算还要补多少，并凭实投记录验收成品。表落在 `orders.db` 的 `bw_*` 表，自带一把
+可重入锁与主后端串行化，事务提交即持久，重启可续办。
+
+### 模型与规则
+
+- **批料（公共库存）**：沿用供料批号，每批**登记一次**初始配料库存（整克，重复登记
+  409）。化验给出批料是否可用与两项成分含量（整数毫克/克）；未出化验前不可领用。
+  复验可更新**可用批**的含量；一旦复验为不可用即**永久隔离**：禁止再称量/投料，
+  工位余料仍可退库，但这批库存不可再领用（再化验成可用也拒绝）。
+- **配料工单**：目标重量 1..200 克、两项成品浓度各自的闭区间（毫克/克）、允许领用的
+  批号 1..8 个。同单号同内容重送取回原单，改内容重用 409。
+- **称量/退料/投料均为整克**。称量把料从公共库存移到该工单工位；可分次投掉或退回
+  任意批号的一部分，**只有退回才重新计入公共库存**。公共库存按
+  `初始库存 − 全员工位占用 − 全员已投量` 实时推算，因此别的工单先领走余量后本单
+  可称额度同步下降，并发下不会超领。
+- **投料按实记账**：每次实投把当时的化验含量快照写入流水（已进杯的料无法取回，
+  复验改含量不影响历史快照）。只要批料**当时可用**且工位足量即入账，**即使结果超重
+  或已无达标补配方案**；超重后补配查询显式标 `OVERWEIGHT`。
+- **补配查询（只读指导，不落账）**：按杯中实际重量与两项成分总量、本工单工位未投
+  余量和当时可领用库存，求让**总重正好达标且两项浓度都合格**的整数投料量，按批号
+  列出 `invest_g / from_station_g / from_public_g`，优先使**补称总克数最少**，同样好
+  任选。其他工单工位上的料不参与。浓度判定只走整数乘法闭区间比较，展示值截断三位
+  小数、**不四舍五入**改变判定。
+  - 已投批号当前不可用 → `blocked=true`、原因 `BLOCKED_BY_QUARANTINED_CHARGE`，
+    不给方案（工单受阻）；
+  - 没有任何整数方案 → `feasible=false`、原因 `NO_REPLENISH_PLAN`。
+  - 两种情况下实投明细与余料仍可正常查看。补配结果只用于指导，称投时仍按当时状态
+    重新校验。
+- **完工验收**：仅当实投达到目标重量与两项浓度、实投涉及批号**当前均可用**且工位
+  没有余料时才可完工；完工冻结验收配料凭据，之后不能再称投。
+- **幂等**：写操作可带 `request_id`；同号同内容（路径+请求体规范化比对）重放返回
+  首次原始结果，同号改内容 → 409 `BW_REQUEST_ID_REUSED`。并发由锁 + SQLite 事务
+  串行化，不超领、不重复入账、不按旧化验放行新操作。
+
+### 接口一览（前缀 `/batchweigh`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/batchweigh/batches` `{batch_id,initial_g,request_id?}` | 批料登记一次初始库存 |
+| POST | `/batchweigh/batches/{id}/assays` `{usable,content_a_mg_per_g,content_b_mg_per_g,note?,request_id?}` | 登记/复验化验（不可用即永久隔离） |
+| GET | `/batchweigh/batches[/{id}]` | 批料库存、化验状态/历史、公共可领量 |
+| POST | `/batchweigh/orders` `{order_id,target_g,conc_a_lo/hi,conc_b_lo/hi,allowed_batches,request_id?}` | 开配料工单（同号同内容取回，改内容 409） |
+| POST | `/batchweigh/orders/{id}/weigh` `{batch_id,grams,request_id?}` | 公共库存→工位 |
+| POST | `/batchweigh/orders/{id}/returns` `{batch_id,grams,request_id?}` | 工位余料→公共库存（隔离批也可退） |
+| POST | `/batchweigh/orders/{id}/charges` `{batch_id,grams,request_id?}` | 工位→调配杯（记当时化验快照） |
+| GET | `/batchweigh/orders[/{id}]` | 实投明细、工位余料、杯中实况、办理状态 |
+| GET | `/batchweigh/orders/{id}/replenish` | 补配方案（补称最少；受阻/无方案显式标注，只读） |
+| POST | `/batchweigh/orders/{id}/complete` `{request_id?}` | 凭实投记录验收完工（冻结凭据） |
+| GET | `/batchweigh/events[?order_id=...]` | 称量/退料/投料/完工全流水 |
+
+拒因：`BW_BATCH_EXISTS`、`BW_BATCH_NOT_FOUND`、`BW_BATCH_NOT_ASSAYED`、
+`BW_BATCH_QUARANTINED`（隔离不可撤销）、`BW_BATCH_NOT_USABLE`、
+`BW_BATCH_NOT_ALLOWED`、`BW_INSUFFICIENT_PUBLIC_STOCK`、
+`BW_INSUFFICIENT_STATION_STOCK`、`BW_ORDER_ID_REUSED`、`BW_ORDER_CLOSED`、
+`BW_REQUEST_ID_REUSED`、`BW_TARGET_WEIGHT_NOT_MET`、
+`BW_CONCENTRATION_OUT_OF_RANGE`、`BW_STATION_NOT_EMPTY`、
+`BW_COMPLETION_BATCH_UNUSABLE`，以及 `BAD_*` 入参错误。
+
+### 接口示例（完整可跑剧情见 `python3 batchweigh_demo.py`）
+
+```bash
+python3 server.py --port 8070 --data-dir data &
+
+# 1) 登记批料初始库存并化验（含量整数毫克/克）
+curl -s -X POST localhost:8070/batchweigh/batches -H 'Content-Type: application/json' \
+  -d '{"batch_id":"P1","initial_g":200}'
+curl -s -X POST localhost:8070/batchweigh/batches/P1/assays -H 'Content-Type: application/json' \
+  -d '{"usable":true,"content_a_mg_per_g":20,"content_b_mg_per_g":80}'
+
+# 2) 开单：目标 100g，甲[30,50]、乙[50,70] 毫克/克，允许 P1/P2
+curl -s -X POST localhost:8070/batchweigh/orders -H 'Content-Type: application/json' -d '{
+  "order_id":"W1","target_g":100,
+  "conc_a_lo":30,"conc_a_hi":50,"conc_b_lo":50,"conc_b_hi":70,
+  "allowed_batches":["P1","P2"]}'
+
+# 3) 称到工位 → 分次实投（每次按当时化验快照记账）
+curl -s -X POST localhost:8070/batchweigh/orders/W1/weigh -H 'Content-Type: application/json' \
+  -d '{"batch_id":"P1","grams":60,"request_id":"w-p1"}'
+curl -s -X POST localhost:8070/batchweigh/orders/W1/charges -H 'Content-Type: application/json' \
+  -d '{"batch_id":"P1","grams":30}'
+
+# 4) 按实际已投查补配：返回各批号 invest/from_station/from_public，补称总克数最少
+curl -s localhost:8070/batchweigh/orders/W1/replenish
+
+# 5) 某批复验为不可用 → 已投该批的单 blocked=true；只允许该批的单 feasible=false
+curl -s -X POST localhost:8070/batchweigh/batches/P2/assays -H 'Content-Type: application/json' \
+  -d '{"usable":false,"content_a_mg_per_g":0,"content_b_mg_per_g":0,"note":"复验不合格"}'
+curl -s localhost:8070/batchweigh/orders/W2/replenish   # reason=BLOCKED_BY_QUARANTINED_CHARGE
+
+# 6) 达标且工位清空后完工，冻结验收凭据；同 request_id 重放返回原结果
+curl -s -X POST localhost:8070/batchweigh/orders/W1/complete -H 'Content-Type: application/json' \
+  -d '{"request_id":"done-w1"}'
+```
+
 ## 文件
 
 - `server.py` — 后端（开单端 + 模拟现场端 + 查账入口 + 装桶质检/补签/出库/召回 +
   一班试样排程路由；管路两库 `orders.db`/`field.db`，仓库与排程 `wh_*`/`sc_*` 表在 orders.db）
 - `scheduling.py` — 一班试样排程子系统：纯标准库排程引擎（回溯求解两阶段优先目标）+
   SQLite 存储/作业表版本/开工完工校验/停用与重排语义
+- `batchweigh.py` — 小批色浆称量与补配子系统：批料库存与化验（隔离不可逆）、称/退/投
+  整克台账与投料当时化验快照、补配整数求解（补称总克数最少的回溯+剪枝，已用朴素暴力
+  oracle 核对）、完工验收凭据、request_id 幂等（`bw_*` 表在 orders.db）
 - `demo.py` — 管路调度小例的可执行演示（自带断言，退出码非 0 即失败）
 - `qc_demo.py` — 装桶后质检放行与召回的可执行接口示例（自带起停/重启、并发与
   独立暴力 oracle 核对，含断言）
 - `sched_demo.py` — 试样排程的可执行接口示例：首次排班、混样延期失效、在制优先重排、
   设备停用变更、检测超期标记、并发首达为准、重启续办（含断言）
+- `batchweigh_demo.py` — 称量与补配的可执行接口示例：分次实投后补配、复验受阻后改用
+  别的批料/判定无法补配、化验快照留痕、隔离批可退不可领、幂等、并发不超领、重启续办（含断言）
 - `demo_data/`、`qc_demo_data/` — 演示运行产生的本地数据（删除即重置）
