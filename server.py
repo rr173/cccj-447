@@ -32,6 +32,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+from scheduling import SchedError, SchedulingStore
+
 # ---------------------------------------------------------------- 基础工具
 
 
@@ -209,6 +211,8 @@ class App:
         self.lock = threading.RLock()   # 串行化所有读写，保证并发下结果唯一确定
         self.orders = Store(os.path.join(data_dir, "orders.db"), ORDERS_SCHEMA)
         self.field = Store(os.path.join(data_dir, "field.db"), FIELD_SCHEMA)
+        # 一班试样排程：表落在 orders.db，共用同一连接与同一把锁
+        self.sched = SchedulingStore(self.orders.conn)
 
     # ---------------- 注册（两端写入相同的初始台账） ----------------
 
@@ -218,6 +222,8 @@ class App:
                 with store.conn:
                     for t in tables:
                         store.conn.execute(f"DELETE FROM {t}")
+            # 排程表在 sched 初始化后才存在，单独清理（含 meta，恢复未开班状态）
+            self.sched.reset()
         return {"ok": True}
 
     def _write_both(self, sql, params, dup_msg):
@@ -1568,6 +1574,19 @@ HELP = {
         "GET  /warehouse/outbound[/{id}]               出库单（锁定签与数量；同单号同批取回原结果）",
         "GET  /warehouse/recall[/{outbound_id}]        召回：可能受隔离影响的签 + 受影响量 min/max（含见证）",
         "GET  /warehouse/rejections                     仓库环节被拒原因",
+        "----- 一班试样作业排程 -----",
+        "POST /sched/shift {horizon?}                   开班（默认 180 分钟，最长 180）",
+        "POST /sched/tick {now}                        推进班次业务时钟（只进不退）",
+        "POST /sched/mixers {id,color}|{mixers:[...]}  登记/更新搅拌机初始颜色",
+        "POST /sched/washes {from_color,to_color,minutes}  登记有向清洗时长",
+        "POST /sched/samples {sample_id,batch_id,mix_times,test_minutes,max_gap,latest_finish}",
+        "                     登记试样单（颜色取自已登记供料批号，一班最多 6 张）",
+        "POST /sched/downtimes {id,resource,start_min,end_min}  登记/更新停用区间（左闭右开）",
+        "DELETE /sched/downtimes/{id}                  删除停用区间（变更即令现行作业表失效）",
+        "POST /sched/publish {now}                     按当前时刻发布一版作业表（含排不进清单）",
+        "POST /sched/operations/{id}/start {now}       开工（引用有效作业表，按所排时刻/设备/前序校验）",
+        "POST /sched/operations/{id}/complete {now}    完工（偏离安排即失效；检测超期标明 overdue）",
+        "GET  /sched/state|versions[/{v}]|operations[/{id}]  排程台账与作业表",
     ],
 }
 
@@ -1658,6 +1677,39 @@ def dispatch(app, method, parts, body, query):
         return 200, app.wh_recall(parts[2])
     if method == "GET" and parts == ["warehouse", "rejections"]:
         return 200, app.wh_list_rejections()
+    # ---------------- 一班试样作业排程 ----------------
+    if method == "POST" and parts == ["sched", "shift"]:
+        return 201, app.sched.open_shift(body)
+    if method == "POST" and parts == ["sched", "tick"]:
+        return 200, app.sched.tick(body)
+    if method == "POST" and parts == ["sched", "mixers"]:
+        return 201, app.sched.register_mixer(body)
+    if method == "POST" and parts == ["sched", "washes"]:
+        return 201, app.sched.register_wash(body)
+    if method == "POST" and parts == ["sched", "samples"]:
+        return 201, app.sched.register_sample(body)
+    if method == "POST" and parts == ["sched", "downtimes"]:
+        return 201, app.sched.upsert_downtime(body)
+    if method == "DELETE" and len(parts) == 3 and parts[:2] == ["sched", "downtimes"]:
+        return 200, app.sched.delete_downtime(parts[2])
+    if method == "POST" and parts == ["sched", "publish"]:
+        return app.sched.publish(body)
+    if method == "POST" and len(parts) == 4 and parts[:2] == ["sched", "operations"] \
+            and parts[3] == "start":
+        return 200, app.sched.start_operation(parts[2], body)
+    if method == "POST" and len(parts) == 4 and parts[:2] == ["sched", "operations"] \
+            and parts[3] == "complete":
+        return 200, app.sched.complete_operation(parts[2], body)
+    if method == "GET" and parts == ["sched", "state"]:
+        return 200, app.sched.state()
+    if method == "GET" and parts == ["sched", "versions"]:
+        return 200, {"versions": app.sched.list_versions()}
+    if method == "GET" and len(parts) == 3 and parts[:2] == ["sched", "versions"]:
+        return 200, app.sched.get_version(parts[2])
+    if method == "GET" and parts == ["sched", "operations"]:
+        return 200, {"operations": app.sched.list_operations()}
+    if method == "GET" and len(parts) == 3 and parts[:2] == ["sched", "operations"]:
+        return 200, app.sched.get_operation(parts[2])
     raise ApiError(404, "NOT_FOUND", "无此入口")
 
 
@@ -1691,13 +1743,18 @@ def make_handler(app):
         def do_POST(self):
             self._go("POST")
 
+        def do_DELETE(self):
+            self._go("DELETE")
+
         def _go(self, method):
             try:
                 u = urlparse(self.path)
                 parts = [p for p in u.path.split("/") if p]
-                body = self._read() if method == "POST" else None
+                body = self._read() if method in ("POST", "DELETE") else None
                 code, obj = dispatch(app, method, parts, body, parse_qs(u.query))
             except ApiError as e:
+                code, obj = e.code, {"error": e.reason, "detail": e.detail}
+            except SchedError as e:
                 code, obj = e.code, {"error": e.reason, "detail": e.detail}
             except Exception as e:  # noqa: BLE001
                 code, obj = 500, {"error": "INTERNAL", "detail": repr(e)}

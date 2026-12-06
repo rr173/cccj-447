@@ -11,6 +11,7 @@
 python3 server.py --port 8070 --data-dir data   # 启动服务
 python3 demo.py                                  # 管路调度自包含演示（自带起停/重启服务，含断言）
 python3 qc_demo.py                               # 装桶质检放行与召回演示（独立 oracle 核对上下界，含断言）
+python3 sched_demo.py                            # 一班试样排程演示（排班/混样延期/停用重排/超期/并发/重启）
 ```
 
 ## 模型
@@ -215,11 +216,89 @@ curl -s localhost:8070/warehouse/recall/OUT-1
 `[2,2]`，并验证矛盾线索/不可满足补签被拒、重启续办、并发不重复交付、
 以及 oracle 逐单核对。
 
+## 一班试样作业排程（`scheduling.py` + `sched_demo.py`）
+
+### 模型与规则
+
+- **班次**：从 0 起算的整数分钟，最长 180；一班最多 6 张试样单。试样单登记已注册的
+  供料批号（颜色取自批号）、各可用搅拌机上的混样时长、检测时长、混样结束到检测开始的
+  最大间隔 `max_gap`、检测最晚完成时刻 `latest_finish`。
+- **资源**：多台搅拌机各带“当前颜色”；清洗组 `CREW`、检测台 `BENCH` 各一个。
+  三者都可登记左闭右开的停用区间。作业不可拆分。
+- **换色**：同机连续同色直接混；换色须在该机下次混样前做一次有向清洗
+  （当前色→目标色，时长按登记值），清洗同时独占该机与清洗组。实际洗完机器即变为
+  洗成的颜色，即使原定试样后来没做。混样一结束即释放搅拌机。
+- **检测窗口**：检测起点须满足 `混样结束 ≤ 检测开始 ≤ 混样结束 + max_gap`，
+  且 `检测结束 ≤ latest_finish`，并不越过班次结束。
+- **排班目标**（`POST /sched/publish`，按班次当前时刻发布一版作业表）：
+  1. 先让最多的“已开始/已完成混样、尚未开始检测”的在制试样拿到合规检测时段；
+  2. 再让最多的未开工试样在班内完成清洗→混样→检测两道工序。
+  同样好任选；排不进去的试样连同原因列入 `unscheduled`
+  （`WASH_NOT_REGISTERED` / `NO_USABLE_MIXER` / `CANNOT_FIT_DEADLINE` /
+  `RESOURCE_CONTENTION` / `TEST_WINDOW_EXPIRED` / `MIX_NOT_REPORTED_DONE`）。
+  求解器为两阶段回溯（规模上限 6 单）：阶段一枚举在制检测的全部可行起点求最大数，
+  阶段二对每个最优检测布局枚举新单的清洗/混样/检测全部整数起点求最大新单数，
+  带上界剪枝与全排即停；已用朴素全整数枚举在 300 个随机极小案例上核对最优性，
+  满规模（6 单/180 分钟）实测单版求解通常 1 秒内。
+- **进度与失效**：开工必须引用仍为 ACTIVE 的作业表中的工序，按所排时刻、实际设备和
+  前序工序状态校验；完工以实际报告为准，旧版作业表中的在做工序也可完工。
+  停用区间变更或完工时刻偏离安排会把现行作业表置 `INVALID`：未开工指令失效、可重新
+  排班，实际历史照常保留。重排沿用已发生的清洗/混样/检测；在做工序继续占用设备，暂按
+  原计划完工时刻排后续；到该时刻仍未报完工时，相关资源按本班剩余时间封锁
+  （作业表里 `carried=true`、`blocked_until=班次结束`），等实际完工再排。
+- **时钟与并发**：班次业务时钟只进不退（`/sched/tick` 或任何带 `now` 的报告都会推进）。
+  开工/完工/排班/停用变更共用主后端同一把全局锁与 SQLite 事务，并发首达为准、结果确定；
+  台账全部落 `orders.db` 的 `sc_*` 表，重启可续办。检测实际完工晚于单据期限时保留实际
+  记录并标 `overdue=true`。
+
+### 接口一览（前缀 `/sched`）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/sched/shift` `{horizon?}` | 开班（默认/上限 180 分钟） |
+| POST | `/sched/tick` `{now}` | 推进班次业务时钟（只进不退，倒退 409） |
+| POST | `/sched/mixers` `{id,color}` 或 `{mixers:[...]}` | 登记搅拌机及初始颜色（有工序后不可改色） |
+| POST | `/sched/washes` `{from_color,to_color,minutes}` | 登记有向清洗时长 |
+| POST | `/sched/samples` `{sample_id,batch_id,mix_times,test_minutes,max_gap,latest_finish}` | 登记试样单（颜色取批号，最多 6 张） |
+| POST | `/sched/downtimes` `{id,resource,start_min,end_min}` | 登记/更新停用区间（变更即令 ACTIVE 表失效） |
+| DELETE | `/sched/downtimes/{id}` | 删除停用区间 |
+| POST | `/sched/publish` `{now?}` | 发布一版作业表（含 operations 与 unscheduled） |
+| POST | `/sched/operations/{id}/start` `{now}` | 开工（所排时刻/设备/前序校验，重复请求幂等） |
+| POST | `/sched/operations/{id}/complete` `{now}` | 完工（偏离即失效；检测超期标 overdue） |
+| GET | `/sched/state` | 班次时钟、机器/试样/清洗/停用台账、全部工序与现行版本 |
+| GET | `/sched/versions[/{v}]` | 各版作业表（ACTIVE/SUPERSEDED/INVALID） |
+| GET | `/sched/operations[/{id}]` | 工序台账（计划与实际起止、状态、超期标记） |
+
+拒因：`CLOCK_MOVED_BACK`、`BAD_START_TIME`、`VERSION_INVALID`、
+`OP_NOT_IN_ACTIVE_VERSION`、`PREDECESSOR_NOT_DONE`、`WASH_NOT_REGISTERED`、
+`TOO_MANY_SAMPLES`、`UNKNOWN_BATCH`、`BAD_DOWNTIME`、`SHIFT_NOT_OPENED` 等。
+
+### 接口示例（完整剧情见 `python3 sched_demo.py`）
+
+```bash
+python3 server.py --port 8070 --data-dir data &
+curl -s -X POST localhost:8070/sched/shift -H 'Content-Type: application/json' -d '{"horizon":180}'
+curl -s -X POST localhost:8070/register/batches -H 'Content-Type: application/json' -d '{"id":"B-R","color":"红"}'
+curl -s -X POST localhost:8070/sched/mixers -H 'Content-Type: application/json' \
+  -d '{"mixers":[{"id":"M1","color":"红"},{"id":"M2","color":"蓝"}]}'
+curl -s -X POST localhost:8070/sched/washes -H 'Content-Type: application/json' \
+  -d '{"from_color":"红","to_color":"蓝","minutes":8}'
+curl -s -X POST localhost:8070/sched/samples -H 'Content-Type: application/json' -d '{
+  "sample_id":"S1","batch_id":"B-R",
+  "mix_times":{"M1":10,"M2":20},"test_minutes":8,"max_gap":15,"latest_finish":35}'
+curl -s -X POST localhost:8070/sched/publish -H 'Content-Type: application/json' -d '{"now":0}'
+# 按所排时刻报开工/完工；混样延期完工后作业表 INVALID，重新 /sched/publish 即得重排版
+```
+
 ## 文件
 
-- `server.py` — 后端（开单端 + 模拟现场端 + 查账入口 + 装桶质检/补签/出库/召回；
-  管路两库 `orders.db`/`field.db`，仓库 `wh_*` 表在 `orders.db`）
+- `server.py` — 后端（开单端 + 模拟现场端 + 查账入口 + 装桶质检/补签/出库/召回 +
+  一班试样排程路由；管路两库 `orders.db`/`field.db`，仓库与排程 `wh_*`/`sc_*` 表在 orders.db）
+- `scheduling.py` — 一班试样排程子系统：纯标准库排程引擎（回溯求解两阶段优先目标）+
+  SQLite 存储/作业表版本/开工完工校验/停用与重排语义
 - `demo.py` — 管路调度小例的可执行演示（自带断言，退出码非 0 即失败）
 - `qc_demo.py` — 装桶后质检放行与召回的可执行接口示例（自带起停/重启、并发与
   独立暴力 oracle 核对，含断言）
+- `sched_demo.py` — 试样排程的可执行接口示例：首次排班、混样延期失效、在制优先重排、
+  设备停用变更、检测超期标记、并发首达为准、重启续办（含断言）
 - `demo_data/`、`qc_demo_data/` — 演示运行产生的本地数据（删除即重置）
